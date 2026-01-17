@@ -3,6 +3,7 @@ use crate::api::control::Metrics;
 use crate::audio_processing::aec3::aec3_common::{
     BLOCK_SIZE, num_bands_for_rate, valid_full_band_rate,
 };
+use crate::audio_processing::aec3::diagnostics::Aec3Diagnostics;
 use crate::audio_processing::aec3::block_processor_metrics::BlockProcessorMetrics;
 use crate::audio_processing::aec3::delay_estimate::DelayEstimate;
 use crate::audio_processing::aec3::echo_path_variability::{DelayAdjustment, EchoPathVariability};
@@ -202,6 +203,13 @@ impl BlockProcessor {
             metrics.delay_ms = 0;
         }
         metrics
+    }
+
+    /// Returns diagnostic data from the most recent frame processing.
+    ///
+    /// See [`Aec3Diagnostics`] for details on the returned data.
+    pub fn get_diagnostics(&self, channel: usize) -> Aec3Diagnostics {
+        self.echo_remover.get_diagnostics(channel)
     }
 }
 

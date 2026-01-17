@@ -4,9 +4,10 @@ use crate::api::{
     config::EchoCanceller3Config,
     control::{EchoControl, Metrics},
 };
-use crate::audio_processing::aec3::{
-    echo_canceller3::EchoCanceller3,
-};
+use crate::audio_processing::aec3::echo_canceller3::EchoCanceller3;
+
+// Re-export diagnostics type for convenience
+pub use crate::audio_processing::aec3::diagnostics::Aec3Diagnostics;
 use crate::audio_processing::audio_buffer::AudioBuffer;
 use crate::audio_processing::high_pass_filter::HighPassFilter;
 use crate::audio_processing::stream_config::StreamConfig;
@@ -343,6 +344,38 @@ impl VoipAec3 {
             self.handle_render_frame(render)?;
         }
         self.process_capture_frame(capture_frame, level_change, output)
+    }
+
+    /// Returns diagnostic data from the most recent frame processing.
+    ///
+    /// This provides internal power spectrum estimates useful for downstream
+    /// DOA estimation and beamformer covariance update gating.
+    ///
+    /// Call this after `process_capture_frame` to get diagnostic data for
+    /// the processed frame.
+    ///
+    /// # Arguments
+    /// * `channel` - Capture channel index (0-based)
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let mut aec = VoipAec3::builder(48000, 1, 1).build()?;
+    ///
+    /// // Process a frame
+    /// aec.process_capture_frame(&capture, false, &mut output)?;
+    ///
+    /// // Get diagnostics for channel 0
+    /// let diag = aec.get_diagnostics(0);
+    ///
+    /// // Use for echo masking in DOA
+    /// for bin in 0..diag.echo_power.len() {
+    ///     let echo_ratio = diag.echo_power[bin] / (diag.nearend_power[bin] + 1e-10);
+    ///     // High ratio = echo-contaminated bin
+    /// }
+    /// ```
+    pub fn get_diagnostics(&self, channel: usize) -> Aec3Diagnostics {
+        self.aec3.get_diagnostics(channel)
     }
 }
 

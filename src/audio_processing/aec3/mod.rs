@@ -16,6 +16,7 @@ pub mod clockdrift_detector;
 pub mod comfort_noise_generator;
 pub mod decimator;
 pub mod delay_estimate;
+pub mod diagnostics;
 pub mod dominant_nearend_detector;
 pub mod downsampled_render_buffer;
 pub mod echo_audibility;

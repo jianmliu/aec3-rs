@@ -8,6 +8,7 @@ use crate::audio_processing::aec3::aec3_common::{
     BLOCK_SIZE, MAX_NUM_BANDS, RENDER_TRANSFER_QUEUE_SIZE_FRAMES, SUB_FRAME_LENGTH,
     num_bands_for_rate, valid_full_band_rate,
 };
+use crate::audio_processing::aec3::diagnostics::Aec3Diagnostics;
 use crate::audio_processing::aec3::api_call_jitter_metrics::ApiCallJitterMetrics;
 use crate::audio_processing::aec3::block_delay_buffer::BlockDelayBuffer;
 use crate::audio_processing::aec3::block_framer::BlockFramer;
@@ -39,6 +40,8 @@ trait BlockProcessorBackend {
     fn set_audio_buffer_delay(&mut self, delay_ms: i32);
 
     fn metrics(&self) -> Metrics;
+
+    fn get_diagnostics(&self, channel: usize) -> Aec3Diagnostics;
 }
 
 impl BlockProcessorBackend for BlockProcessor {
@@ -72,6 +75,10 @@ impl BlockProcessorBackend for BlockProcessor {
 
     fn metrics(&self) -> Metrics {
         BlockProcessor::get_metrics(self)
+    }
+
+    fn get_diagnostics(&self, channel: usize) -> Aec3Diagnostics {
+        BlockProcessor::get_diagnostics(self, channel)
     }
 }
 
@@ -508,6 +515,22 @@ impl EchoControl for EchoCanceller3 {
     }
 }
 
+impl EchoCanceller3 {
+    /// Returns diagnostic data from the most recent frame processing.
+    ///
+    /// This provides internal power spectrum estimates useful for downstream
+    /// DOA estimation and beamformer covariance update gating.
+    ///
+    /// # Arguments
+    /// * `channel` - Capture channel index (0-based)
+    ///
+    /// # Panics
+    /// Panics if `channel >= num_capture_channels`.
+    pub fn get_diagnostics(&self, channel: usize) -> Aec3Diagnostics {
+        self.block_processor.get_diagnostics(channel)
+    }
+}
+
 fn detect_saturation(samples: &[f32]) -> bool {
     samples
         .iter()
@@ -581,8 +604,9 @@ fn fill_tensor_sub_frame(frame: &Tensor3, sub_frame_index: usize, storage: &mut 
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioBuffer, BLOCK_SIZE, BlockProcessorBackend, EchoCanceller3, HighPassFilter, Metrics,
-        RENDER_TRANSFER_QUEUE_SIZE_FRAMES, Tensor2, Tensor3, num_bands_for_rate,
+        Aec3Diagnostics, AudioBuffer, BLOCK_SIZE, BlockProcessorBackend, EchoCanceller3,
+        HighPassFilter, Metrics, RENDER_TRANSFER_QUEUE_SIZE_FRAMES, Tensor2, Tensor3,
+        num_bands_for_rate,
     };
     use crate::api::config::EchoCanceller3Config;
     use crate::api::control::EchoControl;
@@ -998,6 +1022,10 @@ mod tests {
         fn metrics(&self) -> Metrics {
             Metrics::default()
         }
+
+        fn get_diagnostics(&self, _channel: usize) -> Aec3Diagnostics {
+            Aec3Diagnostics::default()
+        }
     }
 
     struct RenderTransportVerificationProcessor {
@@ -1035,6 +1063,10 @@ mod tests {
 
         fn metrics(&self) -> Metrics {
             Metrics::default()
+        }
+
+        fn get_diagnostics(&self, _channel: usize) -> Aec3Diagnostics {
+            Aec3Diagnostics::default()
         }
     }
 
@@ -1090,6 +1122,10 @@ mod tests {
 
         fn metrics(&self) -> Metrics {
             Metrics::default()
+        }
+
+        fn get_diagnostics(&self, _channel: usize) -> Aec3Diagnostics {
+            Aec3Diagnostics::default()
         }
     }
 

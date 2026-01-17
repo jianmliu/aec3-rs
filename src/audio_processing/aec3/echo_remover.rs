@@ -7,6 +7,7 @@ use crate::audio_processing::aec3::aec3_common::{
     Aec3Optimization, BLOCK_SIZE, FFT_LENGTH_BY_2_PLUS_1, detect_optimization, log2_to_db,
     num_bands_for_rate, valid_full_band_rate,
 };
+use crate::audio_processing::aec3::diagnostics::Aec3Diagnostics;
 use crate::audio_processing::aec3::aec3_fft::{Aec3Fft, Window};
 use crate::audio_processing::aec3::comfort_noise_generator::ComfortNoiseGenerator;
 use crate::audio_processing::aec3::delay_estimate::DelayEstimate;
@@ -158,6 +159,36 @@ impl EchoRemover {
         } else {
             None
         }
+    }
+
+    /// Returns diagnostic data from the most recent frame processing.
+    ///
+    /// This provides internal power spectrum estimates useful for downstream
+    /// DOA estimation and beamformer covariance update gating.
+    ///
+    /// # Arguments
+    /// * `channel` - Capture channel index (0-based)
+    ///
+    /// # Panics
+    /// Panics if `channel >= num_capture_channels`.
+    pub fn get_diagnostics(&self, channel: usize) -> Aec3Diagnostics {
+        assert!(channel < self.num_capture_channels);
+
+        let linear_usable = self.aec_state.usable_linear_estimate();
+
+        let mut diag = Aec3Diagnostics::default();
+
+        if linear_usable {
+            diag.echo_power.copy_from_slice(&self.s2_linear[channel]);
+            diag.nearend_power.copy_from_slice(&self.e2[channel]);
+        } else {
+            diag.echo_power.copy_from_slice(&self.r2[channel]);
+            diag.nearend_power.copy_from_slice(&self.y2[channel]);
+        }
+        diag.residual_echo.copy_from_slice(&self.r2[channel]);
+        diag.linear_estimate_usable = linear_usable;
+
+        diag
     }
 
     #[allow(clippy::too_many_arguments)]
