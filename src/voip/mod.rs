@@ -24,6 +24,8 @@ pub struct VoipAec3Builder {
     render_channels: usize, // This could be u16
     capture_channels: usize,
     enable_high_pass: bool,
+    /// Enable linear output buffer for use with process_capture_frame_with_linear_output
+    enable_linear_output: bool,
     config: Option<EchoCanceller3Config>,
     initial_delay_ms: Option<i32>,
 }
@@ -40,6 +42,7 @@ impl VoipAec3Builder {
             render_channels,
             capture_channels,
             enable_high_pass: true,
+            enable_linear_output: false,
             config: None,
             initial_delay_ms: None,
         }
@@ -54,6 +57,16 @@ impl VoipAec3Builder {
     /// Enables or disables the capture high-pass filter (enabled by default).
     pub fn enable_high_pass(mut self, enable: bool) -> Self {
         self.enable_high_pass = enable;
+        self
+    }
+
+    /// Enables or disables linear output buffer allocation (disabled by default).
+    ///
+    /// When enabled, you can use `process_capture_frame_with_linear_output()` to get
+    /// the linear AEC output (before nonlinear suppressor). This is useful for
+    /// beamforming pipelines that need phase-coherent signals.
+    pub fn enable_linear_output(mut self, enable: bool) -> Self {
+        self.enable_linear_output = enable;
         self
     }
 
@@ -150,6 +163,21 @@ impl VoipAec3Builder {
         let capture_scratch = allocate_planar_storage(self.capture_channels, capture_frame_samples);
         let render_scratch = allocate_planar_storage(self.render_channels, render_frame_samples);
         let output_scratch = allocate_planar_storage(self.capture_channels, capture_frame_samples);
+
+        // Allocate linear output buffer if enabled
+        let linear_output_buffer = self.enable_linear_output.then(|| {
+            AudioBuffer::from_sample_rates(
+                self.capture_sample_rate_hz,
+                self.capture_channels,
+                internal_sample_rate as usize,
+                self.capture_channels,
+                self.capture_sample_rate_hz,
+            )
+        });
+        let linear_output_scratch = self
+            .enable_linear_output
+            .then(|| allocate_planar_storage(self.capture_channels, capture_frame_samples));
+
         let hp_scratch = self
             .enable_high_pass
             .then(|| allocate_planar_storage(self.capture_channels, AudioBuffer::SPLIT_BAND_SIZE));
@@ -166,11 +194,13 @@ impl VoipAec3Builder {
             aec3,
             capture_buffer,
             render_buffer,
+            linear_output_buffer,
             capture_stream_config,
             render_stream_config,
             capture_scratch,
             render_scratch,
             output_scratch,
+            linear_output_scratch,
             hp_scratch,
             hp_filter,
         })
@@ -197,11 +227,15 @@ pub struct VoipAec3 {
     aec3: EchoCanceller3,
     capture_buffer: AudioBuffer,
     render_buffer: AudioBuffer,
+    /// Buffer for linear AEC output (before nonlinear suppressor)
+    linear_output_buffer: Option<AudioBuffer>,
     capture_stream_config: StreamConfig,
     render_stream_config: StreamConfig,
     capture_scratch: Vec<Vec<f32>>,
     render_scratch: Vec<Vec<f32>>,
     output_scratch: Vec<Vec<f32>>,
+    /// Scratch buffer for linear output
+    linear_output_scratch: Option<Vec<Vec<f32>>>,
     hp_scratch: Option<Vec<Vec<f32>>>,
     hp_filter: Option<HighPassFilter>,
 }
@@ -332,6 +366,132 @@ impl VoipAec3 {
         Ok(self.aec3.metrics())
     }
 
+    /// Processes a capture frame and returns both suppressed output and linear output.
+    ///
+    /// The linear output is the result of the linear adaptive filter only, without
+    /// the nonlinear suppressor. This is useful for beamforming pipelines that need
+    /// phase-coherent signals.
+    ///
+    /// # Requirements
+    ///
+    /// You must call `enable_linear_output(true)` on the builder to use this method.
+    /// Otherwise, this method will return an error.
+    ///
+    /// # Arguments
+    ///
+    /// * `capture_frame` - Interleaved capture audio (microphone input)
+    /// * `level_change` - True if the input level has changed significantly
+    /// * `output` - Buffer for the suppressed output (with nonlinear processing)
+    /// * `linear_output` - Buffer for the linear AEC output (without nonlinear processing)
+    pub fn process_capture_frame_with_linear_output(
+        &mut self,
+        capture_frame: &[f32],
+        level_change: bool,
+        output: &mut [f32],
+        linear_output: &mut [f32],
+    ) -> VoipResult<Metrics> {
+        // Check that linear output was enabled
+        let (linear_buffer, linear_scratch) = match (
+            self.linear_output_buffer.as_mut(),
+            self.linear_output_scratch.as_mut(),
+        ) {
+            (Some(buf), Some(scratch)) => (buf, scratch),
+            _ => {
+                return Err(VoipAec3Error::LinearOutputNotEnabled);
+            }
+        };
+
+        validate_frame_length(
+            capture_frame.len(),
+            self.capture_channels,
+            self.capture_frame_samples,
+            FrameKind::Capture,
+        )?;
+        validate_output_length(output.len(), self.capture_channels, self.capture_frame_samples)?;
+        validate_output_length(
+            linear_output.len(),
+            self.capture_channels,
+            self.capture_frame_samples,
+        )?;
+
+        copy_interleaved_to_planar(
+            capture_frame,
+            self.capture_channels,
+            self.capture_frame_samples,
+            &mut self.capture_scratch,
+        );
+        let capture_refs: Vec<&[f32]> = self
+            .capture_scratch
+            .iter()
+            .map(|channel| &channel[..self.capture_frame_samples])
+            .collect();
+        self.capture_buffer
+            .copy_from(&capture_refs, &self.capture_stream_config);
+        self.aec3.analyze_capture(&mut self.capture_buffer);
+        self.capture_buffer.split_into_frequency_bands();
+
+        // Copy capture to linear_buffer before processing (they start with the same content)
+        // The linear_buffer will receive the linear AEC output
+        linear_buffer.copy_from(&capture_refs, &self.capture_stream_config);
+        linear_buffer.split_into_frequency_bands();
+
+        if let (Some(filter), Some(scratch)) = (self.hp_filter.as_mut(), self.hp_scratch.as_mut()) {
+            for (ch, slot) in scratch.iter_mut().enumerate() {
+                let src = self.capture_buffer.split_band(ch, 0);
+                slot[..src.len()].copy_from_slice(src);
+            }
+            filter.process(scratch);
+            for (ch, slot) in scratch.iter().enumerate() {
+                let dst = self.capture_buffer.split_band_mut(ch, 0);
+                dst.copy_from_slice(slot);
+            }
+            // Also apply high-pass to linear buffer
+            for (ch, slot) in scratch.iter().enumerate() {
+                let dst = linear_buffer.split_band_mut(ch, 0);
+                dst.copy_from_slice(slot);
+            }
+        }
+
+        // Process with linear output
+        self.aec3.process_capture_with_linear_output(
+            &mut self.capture_buffer,
+            linear_buffer,
+            level_change,
+        );
+
+        // Merge and extract suppressed output
+        self.capture_buffer.merge_frequency_bands();
+        let mut output_refs: Vec<&mut [f32]> = self
+            .output_scratch
+            .iter_mut()
+            .map(|channel| &mut channel[..self.capture_frame_samples])
+            .collect();
+        self.capture_buffer
+            .copy_to_stream(&self.capture_stream_config, &mut output_refs);
+        planar_to_interleaved(
+            &self.output_scratch,
+            self.capture_channels,
+            self.capture_frame_samples,
+            output,
+        );
+
+        // Merge and extract linear output
+        linear_buffer.merge_frequency_bands();
+        let mut linear_refs: Vec<&mut [f32]> = linear_scratch
+            .iter_mut()
+            .map(|channel| &mut channel[..self.capture_frame_samples])
+            .collect();
+        linear_buffer.copy_to_stream(&self.capture_stream_config, &mut linear_refs);
+        planar_to_interleaved(
+            linear_scratch,
+            self.capture_channels,
+            self.capture_frame_samples,
+            linear_output,
+        );
+
+        Ok(self.aec3.metrics())
+    }
+
     /// Convenience helper that optionally feeds a render frame before processing capture audio.
     pub fn process(
         &mut self,
@@ -457,6 +617,8 @@ pub enum VoipAec3Error {
     InvalidChannelCount { render: usize, capture: usize },
     CaptureFrameSize { expected: usize, actual: usize },
     RenderFrameSize { expected: usize, actual: usize },
+    /// Linear output was requested but not enabled in the builder
+    LinearOutputNotEnabled,
     OutputBufferTooSmall { required: usize, actual: usize },
 }
 
@@ -480,6 +642,10 @@ impl fmt::Display for VoipAec3Error {
             VoipAec3Error::RenderFrameSize { expected, actual } => write!(
                 f,
                 "render frame length mismatch: expected {expected} samples, got {actual}"
+            ),
+            VoipAec3Error::LinearOutputNotEnabled => write!(
+                f,
+                "linear output not enabled: call enable_linear_output(true) on the builder"
             ),
             VoipAec3Error::OutputBufferTooSmall { required, actual } => write!(
                 f,

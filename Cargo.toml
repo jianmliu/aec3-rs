@@ -1,7 +1,7 @@
 [package]
 name = "aec3"
 version = "0.1.3"
-edition = "2024"
+edition = "2021"
 authors = ["Angelos-Ermis Mangos"]
 license = "MIT OR BSD-3-Clause"
 description = "An acoustic echo canceller written in rust based on the WebRTC aec3 project"
@@ -12,6 +12,9 @@ num-complex = "0.4.6"
 rustfft = "6.4.1"
 crossbeam-channel = "0.5.15"
 log = "0.4"
+
+[features]
+default = []
 
 [dev-dependencies]
 anyhow = "1.0.100"

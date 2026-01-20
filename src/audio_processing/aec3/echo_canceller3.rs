@@ -361,6 +361,9 @@ impl EchoCanceller3 {
 
         self.empty_render_queue();
 
+        // Track whether linear output is actually being used in this call
+        let use_linear_output = linear_output.is_some();
+
         let saturated = self.saturated_microphone_signal;
         for sub_frame_index in 0..SUB_FRAMES_PER_FRAME {
             let linear_output_ref = linear_output.as_deref_mut();
@@ -373,7 +376,7 @@ impl EchoCanceller3 {
             );
         }
 
-        self.process_remaining_capture_frame_content(level_change, saturated);
+        self.process_remaining_capture_frame_content(level_change, saturated, use_linear_output);
 
         self.data_dumper.dump_wav(
             "aec3_capture_output",
@@ -425,6 +428,7 @@ impl EchoCanceller3 {
         &mut self,
         level_change: bool,
         saturated_microphone_signal: bool,
+        use_linear_output: bool,
     ) {
         if !self.capture_blocker.is_block_available() {
             return;
@@ -440,11 +444,18 @@ impl EchoCanceller3 {
         );
         self.output_framer.insert_block(&self.capture_block);
 
-        if let (Some(framer), Some(linear_block)) = (
-            self.linear_output_framer.as_mut(),
-            self.linear_output_block.as_mut(),
-        ) {
-            framer.insert_block(linear_block);
+        // Only update linear_output_framer if linear output is actually being used.
+        // When export_linear_aec_output=true but process_capture() is called (without
+        // linear output buffer), the framer exists but was never drained by
+        // insert_block_and_extract_sub_frame(), so insert_block() would fail the
+        // assertion that buffer must be empty.
+        if use_linear_output {
+            if let (Some(framer), Some(linear_block)) = (
+                self.linear_output_framer.as_mut(),
+                self.linear_output_block.as_mut(),
+            ) {
+                framer.insert_block(linear_block);
+            }
         }
     }
 
